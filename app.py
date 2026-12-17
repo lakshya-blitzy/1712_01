@@ -1,25 +1,48 @@
-"""Python 3 / Flask port of ``server (1).js``.
+"""A constant HTTP responder: one answer for every request it receives.
 
-The Node original answers every request with one constant and never inspects
-the request it received::
+Every request is answered with status 200, the same 14 body bytes and the same
+framing headers; HEAD is framed without a length and without a body. No
+property of the request selects the answer, and no request body is ever read.
+The first hook below returns it before routing is consulted, so no 404, 405 or
+automatic OPTIONS answer can replace it, and the second hook shapes the
+headers. One startup line is printed once the socket binds, and nothing is
+printed per request. The contract is fixed by ``tests/test_parity.py`` and
+``tests/test_process.py``, which assert it against their own literal values.
 
-    require('http').createServer((req, res) => {
-      res.end('Hello, World!\\n');
-    }).listen(3000, () => console.log('Server running at http://127.0.0.1:3000/'));
-
-The port preserves that observable contract exactly: status 200, the same 14
-body bytes, the same framing headers and the same absences, one startup line
-after the socket binds, and no output per request. Everything the framework
-offers for free — routing, media types, request parsing, configuration — is
-left unused, because the original had none of it.
+Everything the framework offers for free — routing, media types, request
+parsing, configuration — is left unused, because the original had none of it.
 
 Importing this module binds nothing: the server is created inside :func:`main`.
 """
 
-import logging
+try:
+    import http.client
+    import logging
+    import signal
 
-from flask import Flask, Response, request
-from werkzeug.serving import WSGIRequestHandler, make_server
+    from flask import Flask, Response, request
+    from werkzeug.serving import WSGIRequestHandler, make_server
+except KeyboardInterrupt:
+    # An interrupt raised while this module is still importing is a shutdown
+    # request, not an error: exit 0 with nothing on either stream, where an
+    # unhandled KeyboardInterrupt would print a traceback and die by SIGINT.
+    raise SystemExit(0) from None
+
+
+def _end_on_interrupt(signum, frame):
+    """End the process silently with status 0, as an interrupt should."""
+    raise SystemExit(0)
+
+
+if __name__ == "__main__":
+    # Registered as soon as this module runs as the entrypoint, before the
+    # application is built and before main() runs, so an interrupt is silent
+    # from here on. Only the entrypoint gets it: an importer's own SIGINT
+    # handling must not be replaced, and an interrupt during the imports above
+    # is answered by their except clause. SIGTERM keeps its default action, so
+    # it still ends the process by the signal itself.
+    signal.signal(signal.SIGINT, _end_on_interrupt)
+
 
 # The whole content of the service: 14 bytes, byte-identical to the Node body,
 # kept as bytes so no charset can change its length on the wire.
@@ -35,7 +58,10 @@ PORT = 3000
 # number exists once.
 STARTUP_LINE = f"Server running at http://127.0.0.1:{PORT}/"
 
-app = Flask(__name__)
+# The default static_folder registers an implicit /static/<path> file route,
+# so the route table would be empty only while the hook answers every request
+# first. Disabling it makes the empty table a property of the construction.
+app = Flask(__name__, static_folder=None)
 
 
 @app.before_request
@@ -72,6 +98,18 @@ def shape_headers(resp):
     return resp
 
 
+# The parser refuses a request carrying 100 or more headers (the stdlib's
+# private ``http.client._MAXHEADERS``) with "431 Too many headers", before
+# any application code runs. The original's Node 22 parser served up to 1000
+# header lines and refused the 1001st with the same 431, so this raised
+# ceiling admits every count the original served; a refusal past it is the
+# serving layer's own page, not an answer the application codes. The cap
+# counts the blank line ending the header block, so a cap of C admits C-1
+# header lines: 2001 admits 2000, set once here at import for every serving
+# thread and never mutated afterwards.
+http.client._MAXHEADERS = 2001
+
+
 class ParityRequestHandler(WSGIRequestHandler):
     """Trim the serving layer to the output the original produced.
 
@@ -82,13 +120,13 @@ class ParityRequestHandler(WSGIRequestHandler):
     request, and the inherited error path would echo a malformed request line,
     caller-supplied text with its query string, to stderr. ``timeout``
     restores the bound Node's 60-second ``headersTimeout`` put on a connection
-    that never finishes its headers, so a silent socket cannot hold a worker
-    thread for ever; an expiry reaches the silenced error path, not stderr. A
-    request the parser read as HTTP/0.9 is refused with the serving layer's
-    own error page, because that version suppresses the status line and every
-    header and would otherwise answer with a bare body. ``handle_expect_100``
-    writes nothing, leaving the one ``100 Continue`` frame ``run_wsgi`` sends
-    ahead of the reply.
+    that never finishes its headers: socketserver applies it to each request
+    socket, so a silent one cannot hold a worker thread for ever; an expiry
+    reaches the silenced error path, not stderr. A request the parser read as
+    HTTP/0.9 is refused with the serving layer's own error page, because that
+    version suppresses the status line and every header and would otherwise
+    answer with a bare body. ``handle_expect_100`` writes nothing, leaving the
+    one ``100 Continue`` frame ``run_wsgi`` sends ahead of the reply.
 
     No connection header is emitted from the application: this serving layer
     appends its own ``Connection: close`` after the application's headers, so
@@ -97,10 +135,6 @@ class ParityRequestHandler(WSGIRequestHandler):
     the socket will be reused.
     """
 
-    # Node's headersTimeout (60 seconds) destroyed a connection that had not
-    # finished sending its headers. Nothing bounded one here, so a client that
-    # opened a socket and stayed silent held a worker thread for the process's
-    # whole life. socketserver applies this to the request socket.
     timeout = 60
 
     def parse_request(self):
@@ -125,8 +159,6 @@ class ParityRequestHandler(WSGIRequestHandler):
         super().send_error(code, message, explain)
 
     def handle_expect_100(self):
-        # run_wsgi writes one "100 Continue" frame itself, ahead of the reply,
-        # so the inherited handler must not write a second one.
         return True
 
     def log_request(self, code="-", size="-"):
@@ -162,8 +194,11 @@ def main():
     )
     print(STARTUP_LINE, flush=True)
 
-    # No signal handler is installed, matching the original: SIGTERM must end
-    # the process immediately, with no drain and no shutdown line.
+    # As the entrypoint, SIGINT is answered by the module-scope handler, so
+    # this clause covers the other caller: a module that imports this file and
+    # calls main() itself, where that handler is deliberately not installed.
+    # No handler exists for SIGTERM, matching the original, so SIGTERM still
+    # ends the process immediately with no drain and no shutdown line.
     try:
         server.serve_forever()
     except KeyboardInterrupt:

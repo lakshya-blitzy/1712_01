@@ -543,6 +543,33 @@ def test_get_response_headers_on_the_wire():
     assert len(body) == 14
 
 
+def test_a_request_past_the_stdlib_header_cap_is_still_served():
+    """A request with more headers than the stdlib allows is still answered.
+
+    The stdlib's request parser refuses a request carrying 100 headers with
+    "431 Too many headers" before any application code runs. The original's
+    Node 22 parser served up to 1000 header lines and refused the 1001st with
+    the same 431, so the raised ceiling admits every count it served; a
+    refusal past it is the serving layer's own page, not an answer the
+    application codes. This request, well past the default, still gets the one
+    reply: status 200 and the 14 bytes.
+    """
+    request = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n"
+    request += b"".join(
+        b"X-H" + str(index).encode("ascii") + b": 1\r\n"
+        for index in range(150)
+    )
+    request += b"\r\n"
+    with running_server():
+        reply = _request(request)
+        status_line, headers, body = _split_response(reply)
+
+    assert status_line == b"HTTP/1.1 200 OK"
+    assert _header(headers, b"content-length") == [EXPECTED_LENGTH]
+    assert body == EXPECTED_BODY
+    assert len(body) == 14
+
+
 def test_non_loopback_address_gets_the_same_reply():
     """The bind covers every interface, so another host can reach it.
 
@@ -723,7 +750,7 @@ def test_sigterm_ends_the_process_and_releases_the_port():
             assert proc.returncode == -signal.SIGTERM
         else:
             assert proc.returncode != 0
-        # No shutdown line: the application installs no signal handler.
+        # No shutdown line: the application installs no handler for SIGTERM.
         assert proc.stdout.read() == b""
 
     # Port released, shown the way an operator would show it: a fresh instance
