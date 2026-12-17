@@ -143,10 +143,14 @@ class ParityRequestHandler(WSGIRequestHandler):
     that never finishes its headers: socketserver applies it to each request
     socket, so a silent one cannot hold a worker thread for ever; an expiry
     reaches the silenced error path, not stderr. A request the parser read as
-    HTTP/0.9 is refused with the serving layer's own error page, because that
-    version suppresses the status line and every header and would otherwise
-    answer with a bare body. ``handle_expect_100`` writes nothing, leaving the
-    one ``100 Continue`` frame ``run_wsgi`` sends ahead of the reply.
+    HTTP/0.9 is answered rather than refused. Its version is raised to the
+    serving layer's own before the reply is written, so the status line and
+    the headers that version suppresses survive: the client gets the framed
+    reply the original sent, where a refusal would reject a request it served.
+    A line that names no version is completed before the parser reads it,
+    because the original answered every method on such a line.
+    ``handle_expect_100`` writes nothing, leaving the one ``100 Continue``
+    frame ``run_wsgi`` sends ahead of the reply.
 
     No connection header is emitted from the application: this serving layer
     appends its own ``Connection: close`` after the application's headers, so
@@ -158,15 +162,31 @@ class ParityRequestHandler(WSGIRequestHandler):
     timeout = 60
 
     def parse_request(self):
-        # A request line without a version is read as HTTP/0.9, which
-        # suppresses the status line and every header: answering one would put
-        # a bare body on the wire. The parser's own answer stands for anything
-        # it already refused, and a real HTTP/1.0 or 1.1 request is untouched.
+        # A request line that names no version is read as HTTP/0.9, which
+        # suppresses the status line and every header, and the parser accepts
+        # only GET on such a line: every other method would be refused before
+        # the application ran, though the original answered all of them that
+        # way. Making the assumed version explicit lifts that rule and changes
+        # nothing else, since the method, the target and the header block stay
+        # exactly as sent.
+        requestline = self.raw_requestline.decode("iso-8859-1")
+        if len(requestline.split()) == 2:
+            self.raw_requestline = (
+                requestline.rstrip("\r\n") + " HTTP/0.9\r\n"
+            ).encode("iso-8859-1")
+        # The parser's own refusals stand, and each is already sent as its
+        # framed page: a line without two tokens, a version token it cannot
+        # read and a header block past its ceiling are answered before this
+        # returns.
         if not super().parse_request():
             return False
+        # A version below HTTP/1.0 would put a bare body on the wire, because
+        # that version suppresses the status line and every header. Raising it
+        # to the serving layer's own keeps both, which is the framed reply the
+        # original sent to the same request; refusing here instead would
+        # reject a request the original served.
         if self.request_version < "HTTP/1.0":
-            self.send_error(400, "Bad request syntax (%r)" % self.requestline)
-            return False
+            self.request_version = self.protocol_version
         return True
 
     def send_error(self, code, message=None, explain=None):

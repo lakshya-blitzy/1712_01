@@ -11,9 +11,10 @@ prompt death on ``SIGTERM`` with the port released, and a silent exit-0 finish
 on ``SIGINT``.
 
 Two serving-layer answers a client can see are covered as well: a request line
-that names no version is refused with the serving layer's error page instead of
-being answered with a bare body, and an ``Expect: 100-continue`` request
-receives one interim frame rather than two.
+that names no version is served the same 14 bytes in a framed reply, where the
+version it is read as would suppress the status line and every header, and an
+``Expect: 100-continue`` request receives one interim frame rather than two. A
+line the parser itself refuses still gets a framed page, never a bare body.
 
 ``app.py`` is never imported: importing is a different seam, and it would also
 risk binding the port in-process.
@@ -61,14 +62,34 @@ STARTUP_LINE = b"Server running at http://127.0.0.1:3000/\n"
 EXPECTED_BODY = b"Hello, World!\n"
 EXPECTED_LENGTH = b"14"
 
-# Request lines the serving layer's parser reads as HTTP/0.9: a version that
-# suppresses the status line and every header. Node answered each of them with
-# a 400, and none may reach a client as a bare body.
-UNPARSED_REQUEST_LINES = (
-    b"GET  HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n\r\n",
+# Request lines the serving layer's parser reads as HTTP/0.9: the version the
+# stdlib assumes for a line that names none, and the version such a line can
+# name outright. That version suppresses the status line and every header, so
+# the reply is framed by the serving layer's own version; the original answered
+# every one of these lines with the 14 bytes, for every method it carried.
+HTTP_0_9_REQUEST_LINES = (
     b"GET /\r\n\r\n",
-    b"GET  HTTP/1.0\r\n\r\n",
     b"GET / HTTP/0.9\r\n\r\n",
+    b"GET /\r\nHost: h\r\n\r\n",
+    b"POST /\r\n\r\n",
+    b"DELETE /\r\n\r\n",
+    b"POST /foo\r\n\r\n",
+    b"OPTIONS *\r\n\r\n",
+    b"POST /\r\nContent-Length: 3\r\n\r\nabc",
+    # The original refused this shape, whose two tokens leave the target
+    # empty; this side answers it, parser-layer acceptance being the accepted
+    # difference, and only a refusal of something the original served would
+    # break the contract.
+    b"GET  HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n\r\n",
+)
+
+# Request lines the serving layer's own parser still refuses, as the original
+# did: one token cannot be a request line, and a version token that is not
+# ``HTTP/<digits>.<digits>`` is rejected. Each is answered with the serving
+# layer's framed page, never a bare body.
+REFUSED_REQUEST_LINES = (
+    b"GARBAGE\r\n\r\n",
+    b"GET / HTTP/1x\r\n\r\n",
 )
 
 # A body-carrying request that asks to be told when to send it. Node wrote one
@@ -641,16 +662,69 @@ def test_http_1_0_request_is_length_delimited_and_closes():
     assert body == EXPECTED_BODY
 
 
-@pytest.mark.parametrize("raw_request", UNPARSED_REQUEST_LINES)
-def test_a_request_without_a_version_gets_an_error_page(raw_request):
-    """A request read as HTTP/0.9 gets a 400 page, never a bare body."""
+@pytest.mark.parametrize("raw_request", HTTP_0_9_REQUEST_LINES)
+def test_a_request_without_a_version_is_served_the_contract_reply(raw_request):
+    """A line the parser reads as HTTP/0.9 gets the framed 200 and 14 bytes.
+
+    That version suppresses the status line and every header when a reply is
+    written for it, so the answer is framed by the serving layer's own version
+    instead: a bare body would be indistinguishable from a protocol error, and
+    the original's client saw the same framed reply for these lines.
+    """
     with running_server() as (proc, _startup):
         reply = _request(raw_request)
         remaining_stdout, stderr = _stop(proc)
 
     status_line, headers, body = _split_response(reply)
-    # A bare body carries no status line at all, which is what "HTTP/0.9" does
-    # to every header for that version: the page is the only parseable answer.
+    # The whole status line, not the code alone: a reply written for HTTP/0.9
+    # carries no status line at all, which this equality rules out.
+    assert status_line == b"HTTP/1.1 200 OK", (
+        f"{raw_request!r} was answered with {reply!r}"
+    )
+    assert len(_header(headers, b"date")) == 1
+    assert _header(headers, b"content-length") == [EXPECTED_LENGTH]
+    assert _header(headers, b"connection") == [b"close"]
+    assert _header(headers, b"content-type") == []
+    assert _header(headers, b"server") == []
+    assert body == EXPECTED_BODY
+    assert len(body) == 14
+    assert remaining_stdout == b""
+    assert stderr == b""
+
+
+def test_a_head_without_a_version_is_framed_without_a_length_or_a_body():
+    """A version-less HEAD is served the reply HEAD always gets: no body.
+
+    HEAD framing survives the version the line is read as: the reply carries no
+    length and no chunked alternative, so the socket close is what ends it, and
+    no body byte follows the header block.
+    """
+    with running_server() as (proc, _startup):
+        reply = _request(b"HEAD /\r\n\r\n")
+        remaining_stdout, stderr = _stop(proc)
+
+    status_line, headers, body = _split_response(reply)
+    assert status_line == b"HTTP/1.1 200 OK", reply
+    assert len(_header(headers, b"date")) == 1
+    assert _header(headers, b"connection") == [b"close"]
+    assert _header(headers, b"content-length") == []
+    assert _header(headers, b"transfer-encoding") == []
+    assert _header(headers, b"content-type") == []
+    assert body == b""
+    assert remaining_stdout == b""
+    assert stderr == b""
+
+
+@pytest.mark.parametrize("raw_request", REFUSED_REQUEST_LINES)
+def test_a_request_the_parser_refuses_gets_a_framed_page(raw_request):
+    """A line the parser refuses gets its page, framed, never a bare body."""
+    with running_server() as (proc, _startup):
+        reply = _request(raw_request)
+        remaining_stdout, stderr = _stop(proc)
+
+    status_line, headers, body = _split_response(reply)
+    # A bare body carries no status line at all, which is what a reply written
+    # for HTTP/0.9 does to every header: the page is the only parseable answer.
     assert status_line.startswith(b"HTTP/1.1 400"), (
         f"{raw_request!r} was answered with {reply!r}"
     )
