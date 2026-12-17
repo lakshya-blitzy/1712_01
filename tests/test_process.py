@@ -98,7 +98,8 @@ HEAD_BODY_GRACE = 1.0
 
 
 def _terminate(proc, timeout=10.0):
-    """End a child, waiting for it and escalating only if it ignores SIGTERM."""
+    """End a child, waiting for it and escalating only if it ignores
+    SIGTERM."""
     if proc.poll() is not None:
         return
     proc.terminate()
@@ -110,14 +111,34 @@ def _terminate(proc, timeout=10.0):
 
 
 def _fail_startup(proc, reason):
-    """Report a child that never printed its startup line, with its stderr."""
+    """Report a child that never printed its startup line, with its stderr.
+
+    The message carries only what this run observed: the caller's ``reason``
+    and the child's own stderr. Every caller gets here after this module
+    claimed the port and its wildcard probe confirmed nothing holds it, so a
+    port conflict is named only when the child's stderr shows the bind failing
+    that way; otherwise the reader is sent to the child's own output instead of
+    to a cause this module has just ruled out.
+    """
     _terminate(proc)
     stderr = proc.stderr.read().decode("utf-8", "replace")
-    pytest.fail(
-        f"app.py did not report readiness: {reason}.\n"
-        f"Port {PORT} is most likely already in use by another process.\n"
-        f"child stderr:\n{stderr}"
+    lowered = stderr.lower()
+    bind_conflict_markers = (
+        "address already in use",
+        "in use by another program",
+        "eaddrinuse",
     )
+    message = f"app.py did not report readiness: {reason}.\n"
+    if any(marker in lowered for marker in bind_conflict_markers):
+        message += (
+            f"Port {PORT} is the likely cause: the child's stderr "
+            "reports the address is already in use.\n"
+        )
+    if stderr.strip():
+        message += f"child stderr:\n{stderr}"
+    else:
+        message += "child stderr: the child wrote nothing to it"
+    pytest.fail(message)
 
 
 def _read_startup(proc):
@@ -152,7 +173,8 @@ def _read_startup(proc):
             if proc.poll() is not None:
                 _fail_startup(
                     proc,
-                    f"exited with status {proc.returncode} before printing a line",
+                    f"exited with status {proc.returncode} "
+                    "before printing a line",
                 )
             continue
         if not line:
@@ -315,7 +337,8 @@ def _recv_exactly(sock, count):
         chunk = sock.recv(min(remaining, 65536))
         if not chunk:
             pytest.fail(
-                f"connection closed with {remaining} of {count} body bytes outstanding"
+                f"connection closed with {remaining} of {count} body bytes "
+                "outstanding"
             )
         chunks.append(chunk)
         remaining -= len(chunk)
@@ -325,8 +348,9 @@ def _recv_exactly(sock, count):
 def _read_header_block(sock):
     """Read until the blank line ends the header block, returning all of it.
 
-    The buffer may carry body bytes read in the same ``recv``; the caller counts
-    them against the declared length rather than discarding and re-reading them.
+    The buffer may carry body bytes read in the same ``recv``; the caller
+    counts them against the declared length rather than discarding and
+    re-reading them.
     """
     buffer = b""
     while b"\r\n\r\n" not in buffer:
@@ -378,7 +402,9 @@ def _request(raw_request, host=HOST):
     the loopback unless a test needs to prove the bind covers every interface.
     """
     method = raw_request.split(b" ", 1)[0]
-    with socket.create_connection((host, PORT), timeout=SOCKET_TIMEOUT) as sock:
+    with socket.create_connection(
+        (host, PORT), timeout=SOCKET_TIMEOUT
+    ) as sock:
         sock.sendall(raw_request)
         received = _read_header_block(sock)
         head, _, body = received.partition(b"\r\n\r\n")
@@ -417,8 +443,9 @@ def test_startup_line_is_exact_and_the_only_output():
             assert body == EXPECTED_BODY
         remaining_stdout, stderr = _stop(proc)
 
-    # The original logs once, at startup, and never per request: that is why the
-    # application silences the access log and keeps the serving layer quiet.
+    # The original logs once, at startup, and never per request: that is why
+    # the application silences the access log and keeps the serving layer
+    # quiet.
     assert remaining_stdout == b""
     assert stderr == b""
 
@@ -563,9 +590,9 @@ def test_200_requests_at_50_way_concurrency_are_all_identical():
             status_line, _, body = _split_response(reply)
             record = (status_line, body)
         except BaseException as exc:
-            # BaseException, not Exception: a failed framed read raises pytest's
-            # Failed (a BaseException), and losing it in the thread would leave a
-            # short result list instead of the reason.
+            # BaseException, not Exception: a failed framed read raises
+            # pytest's Failed (a BaseException), and losing it in the thread
+            # would leave a short result list instead of the reason.
             with lock:
                 errors.append(f"request {index}: {exc!r}")
             return
@@ -605,8 +632,8 @@ def test_bind_conflict_exits_1_with_no_stdout():
             check=False,
         )
 
-    # make_server raises before the print runs, so a failed bind stays silent on
-    # stdout. The serving layer's wording is its own and is not asserted.
+    # make_server raises before the print runs, so a failed bind stays silent
+    # on stdout. The serving layer's wording is its own and is not asserted.
     assert result.returncode == 1
     assert result.stdout == b""
     assert result.stderr != b""

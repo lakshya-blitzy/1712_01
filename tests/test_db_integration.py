@@ -19,6 +19,7 @@ application behaviour and nothing here imports the application.
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -179,6 +180,43 @@ SETTINGS, MANIFEST_PROBLEM = load_settings(MANIFEST_PATH)
 SKIP_REASON = skip_reason(SETTINGS, MANIFEST_PROBLEM)
 
 
+def probe_round_trip(engine) -> int:
+    """Open one connection and return the ``SELECT 1`` scalar it produces.
+
+    The connect attempt is the one place the driver holds the configured
+    password: psycopg's ``connect`` receives it in its ``conninfo`` and in its
+    keyword arguments, and pytest renders the arguments of every frame in a
+    failure's traceback, so a driver error propagating out of here would print
+    the secret in the test's failure text — the console, the CI log or any
+    captured output. Masking the URL is not enough for that reason: the masked
+    repr belongs to ``URL``, not to the driver's frames.
+
+    The failure is therefore converted once, at this boundary, and re-raised
+    ``from None``. Suppressing the context is what removes the driver's
+    traceback and its chained exception from the rendered output, so no frame
+    that held the credential is printed at all. The message names the driver's
+    error class and nothing else, because the driver's own text can echo the
+    connection parameters it was given: no host, port, user, database name,
+    value, fragment, length or digest is repeated here.
+
+    The class name is read through ``sys.exc_info()`` rather than
+    ``except Exception as exc`` so this frame binds no exception object: a
+    ``--showlocals`` run renders a frame's locals, and an exception object
+    carries the driver's message in its ``args``. ``sys.exc_info()[0]`` is
+    ``None`` only outside an exception handler, so the fallback word covers a
+    case that cannot arise without changing what a real failure reports.
+    """
+    try:
+        with engine.connect() as connection:
+            return connection.execute(text("SELECT 1")).scalar_one()
+    except Exception:
+        error_class = getattr(sys.exc_info()[0], "__name__", "unknown error")
+        raise AssertionError(
+            f"datastore round trip failed: {error_class}: the driver's own "
+            "message is withheld because it can carry connection parameters"
+        ) from None
+
+
 @pytest.mark.skipif(bool(SKIP_REASON), reason=SKIP_REASON or "")
 def test_datastore_connectivity():
     """Connect to the configured database and prove the round trip works.
@@ -187,7 +225,9 @@ def test_datastore_connectivity():
     its ``repr`` and ``str`` render the password as ``***``, so a URL surfaced
     in an assertion failure, a traceback or a log discloses nothing, while a
     hand-built DSN would print the secret in full the first time this test
-    failed.
+    failed. That masking covers this frame only, which is why the connect
+    attempt itself goes through ``probe_round_trip``: the driver's frames hold
+    the password in its own arguments and are converted there.
     """
     url = URL.create(
         "postgresql+psycopg",
@@ -206,12 +246,51 @@ def test_datastore_connectivity():
         url, connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS}
     )
     try:
-        with engine.connect() as connection:
-            # The scalar round trip, not the connect call, is what proves the
-            # credentials: a connection that opens but cannot execute fails
-            # here.
-            assert connection.execute(text("SELECT 1")).scalar_one() == 1
+        scalar = probe_round_trip(engine)
     finally:
-        # A failing assertion must not leak a pooled connection into the rest
-        # of the session.
+        # A failing connect must not leak a pooled connection into the rest of
+        # the session.
         engine.dispose()
+    # The scalar round trip, not the connect call, is what proves the
+    # credentials: a connection that opens but cannot execute fails inside the
+    # helper. The comparison is made out here, outside the helper's converted
+    # region, so a genuine mismatch fails with an ordinary assertion and its
+    # own diagnostic instead of the withheld-message failure.
+    assert scalar == 1
+
+
+class RefusingEngine:
+    """An engine stand-in whose connect attempt always fails.
+
+    ``connect`` is a context-manager entry point on a real engine, so the
+    stand-in raises before yielding anything and the helper's ``with`` never
+    enters: that is the shape of a driver failure, without a datastore. The
+    error it raises carries a synthetic marker standing in for the driver's
+    message, which is the text the helper must not repeat.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def connect(self):
+        raise self.error
+
+
+def test_probe_round_trip_withholds_the_driver_message():
+    """A failed connect reports the error class and never the driver's text.
+
+    This test carries no skip marker, unlike the connectivity test it protects:
+    the conversion the helper performs must hold wherever the suite runs,
+    including on a machine where the datastore settings are unset. The marker
+    word is plainly synthetic and is tied to nothing in the environment.
+    """
+    marker = "synthetic-echo-marker"
+    stand_in = RefusingEngine(
+        RuntimeError(f"connect attempt failed and said: {marker}")
+    )
+    with pytest.raises(AssertionError) as raised:
+        probe_round_trip(stand_in)
+    message = str(raised.value)
+    assert raised.value.__suppress_context__ is True
+    assert marker not in message
+    assert "RuntimeError" in message
