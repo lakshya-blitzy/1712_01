@@ -98,15 +98,35 @@ def shape_headers(resp):
     return resp
 
 
-# The parser refuses a request carrying 100 or more headers (the stdlib's
-# private ``http.client._MAXHEADERS``) with "431 Too many headers", before
-# any application code runs. The original's Node 22 parser served up to 1000
-# header lines and refused the 1001st with the same 431, so this raised
-# ceiling admits every count the original served; a refusal past it is the
-# serving layer's own page, not an answer the application codes. The cap
-# counts the blank line ending the header block, so a cap of C admits C-1
-# header lines: 2001 admits 2000, set once here at import for every serving
-# thread and never mutated afterwards.
+# The stdlib parser holds every header line it reads, the blank line that
+# ends the block included, and the serving layer answers "431 Too many
+# headers" once that count passes the private ``http.client._MAXHEADERS``,
+# before any application code runs. The cap therefore admits one line fewer
+# than its value, and the default of 100 admits 99.
+#
+# The source sets no ``server.maxHeadersCount``, so its Node 22 runtime
+# applied its own ceiling of 1000 header lines and refused the 1001st with
+# the same 431. The 2000 that the Node documentation gives for that option
+# applies only to a server that sets it, so it is not the boundary of the
+# source's runtime.
+#
+# A cap of 2001 admits 2000 lines, which covers every count the source
+# served. A request past that count gets the serving layer's own page rather
+# than an answer this application codes, parser-level rejections being an
+# accepted difference rather than emulated behaviour.
+#
+# This is the port's one dependence on a private CPython name, and the guard
+# below makes a rename of it fail loudly rather than leave the cap at 99
+# admitted lines in silence. The write happens once, at import, before any
+# serving thread exists, and is never repeated; a process that imports this
+# module raises its own interpreter's cap with it, which is why the test
+# modules see the raised value.
+if not hasattr(http.client, "_MAXHEADERS"):
+    raise RuntimeError(
+        "http.client._MAXHEADERS is missing: this interpreter renamed the "
+        "parser's private header cap, so the serving layer's ceiling cannot "
+        "be raised"
+    )
 http.client._MAXHEADERS = 2001
 
 
@@ -178,11 +198,22 @@ class ParityRequestHandler(WSGIRequestHandler):
         super().send_header(keyword, value)
 
 
+def _discard_request_error(request, client_address):
+    """Write nothing where socketserver prints a failed request traceback."""
+
+
 def main():
     """Bind the literal socket, announce it once, and serve until signalled."""
-    # Silences the development-server banner; nothing else may be logged
-    # either, because the process prints exactly one line in its lifetime.
-    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    # The process prints one line in its lifetime, so the serving layer's own
+    # output is closed here: the level silences the development-server banner
+    # and the access log, and the null handler stops the framework adding a
+    # stderr handler of its own on first use, which is what would otherwise
+    # carry the diagnostic for an exception it caught itself. A bind conflict
+    # still writes its diagnostic to stderr, because that text is printed
+    # directly rather than logged.
+    werkzeug_logger = logging.getLogger("werkzeug")
+    werkzeug_logger.setLevel(logging.ERROR)
+    werkzeug_logger.addHandler(logging.NullHandler())
 
     # make_server binds during construction, so a busy port raises here and the
     # startup line below is never printed: a supervisor that waits for the line
@@ -192,6 +223,9 @@ def main():
     server = make_server(
         HOST, PORT, app, threaded=True, request_handler=ParityRequestHandler
     )
+    # socketserver would print a failed request's traceback, which the
+    # original never produced.
+    server.handle_error = _discard_request_error
     print(STARTUP_LINE, flush=True)
 
     # As the entrypoint, SIGINT is answered by the module-scope handler, so
