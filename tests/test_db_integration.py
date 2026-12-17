@@ -185,11 +185,14 @@ def probe_round_trip(engine) -> int:
 
     The connect attempt is the one place the driver holds the configured
     password: psycopg's ``connect`` receives it in its ``conninfo`` and in its
-    keyword arguments, and pytest renders the arguments of every frame in a
-    failure's traceback, so a driver error propagating out of here would print
-    the secret in the test's failure text — the console, the CI log or any
-    captured output. Masking the URL is not enough for that reason: the masked
-    repr belongs to ``URL``, not to the driver's frames.
+    keyword arguments. A driver error propagating out of here would print the
+    secret in the test's failure text — the console, the CI log or any
+    captured output — through any of three channels: the driver's exception
+    text, which echoes the connection parameters it was given; the default
+    traceback, which renders the arguments of every frame, the ``connect``
+    frame's included; and a ``--showlocals`` run, which renders the locals of
+    those frames as well. Masking the URL is not enough for those reasons: the
+    masked repr belongs to ``URL``, not to the driver's frames.
 
     The failure is therefore converted once, at this boundary, and re-raised
     ``from None``. Suppressing the context is what removes the driver's
@@ -236,8 +239,8 @@ def test_datastore_connectivity():
         host=os.environ[SETTINGS["host"]],
         # Safe to convert: this body runs only when SKIP_REASON is None, which
         # is the case only once the guard has held this value to the manifest's
-        # `port` format, so dropping the leading zeros leaves 1 to 5 ASCII
-        # digits. That keeps `int` inside its digit limit even where the
+        # ``port`` format, so dropping the leading zeros leaves 1 to 5 ASCII
+        # digits. That keeps ``int`` inside its digit limit even where the
         # setting is a long run of zeros the guard accepts.
         port=int(os.environ[SETTINGS["port"]].lstrip("0")),
         database=os.environ[SETTINGS["database"]],

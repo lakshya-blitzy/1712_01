@@ -92,7 +92,8 @@ def _is_port(value: str) -> bool:
     entry as ``malformed``. Leading zeros are dropped, so a zero-padded port
     still reads as its numeric value, and the remaining ASCII digits are
     compared with ``65535`` by length and then as strings, which is numeric
-    order for ASCII digits. No digit of the value is counted or returned.
+    order for ASCII digits. Only the boolean verdict leaves the guard, so no
+    length or fragment of the value is reported.
     """
     if not (value.isascii() and value.isdigit()):
         return False
@@ -156,6 +157,12 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
     entries = document.get("variables")
     if not isinstance(entries, list):
         raise ManifestError("manifest key 'variables' must be an array")
+    # An empty array is a schema mismatch rather than a valid inventory: the
+    # report is one verdict per entry, so a manifest carrying none would finish
+    # having examined nothing and report no drift, which reads the same as a
+    # configuration that is fully in place.
+    if not entries:
+        raise ManifestError("manifest declares no variables")
 
     seen: set[str] = set()
     for index, entry in enumerate(entries):
