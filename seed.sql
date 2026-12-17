@@ -1,9 +1,11 @@
 -- seed.sql — operator-run bootstrap. Creates app_user if absent and inserts or
 -- rotates the single admin row. The password is read from the environment by
 -- name at run time; no value is stored in this file. It must not arrive as a
--- psql -v argument or as a shell literal: neither writes the value into a file,
--- but both leave it in the shell history and in the process argument list,
--- whereas \getenv leaves it in the environment only.
+-- psql -v argument or as a shell literal: both leave it in the shell history
+-- and in the process argument list. \getenv keeps it out of the file, the
+-- command line and the process argument list, but not out of the process
+-- environment: the export it reads is typed into the shell, so the value also
+-- lands in the shell's history file (README.md, docs/environment-setup.md).
 --
 -- Operator-run only: the application and the test suite never invoke, import
 -- or depend on this script.
@@ -15,6 +17,12 @@
 -- is an operator decision made outside this file.
 
 \set ON_ERROR_STOP on
+-- psql's default verbosity appends a server error's DETAIL, HINT and CONTEXT,
+-- and PostgreSQL reports the failing row in DETAIL. A pre-existing
+-- app_user.password carrying a CHECK constraint or a unique index would
+-- therefore print the credential there. terse prints the primary fields only;
+-- the primary message still names the failing constraint.
+\set VERBOSITY terse
 \getenv admin_password B_DB_PASSWORD
 
 -- config/required_env.json declares B_DB_PASSWORD non_empty, so an undefined or
