@@ -7,7 +7,8 @@ request, the headers that reach the socket, HEAD framing, the reply to an
 HTTP/1.0 request, an answer on the host's non-loopback address (the only way
 to tell a bind on every interface from a loopback-only bind), correctness at
 50-way concurrency, exit code 1 with nothing on stdout when the port is taken,
-and prompt death on ``SIGTERM`` with the port released.
+prompt death on ``SIGTERM`` with the port released, and a silent exit-0 finish
+on ``SIGINT``.
 
 Two serving-layer answers a client can see are covered as well: a request line
 that names no version is refused with the serving layer's error page instead of
@@ -470,8 +471,10 @@ def _request(raw_request, host=HOST):
     serving layer drains the request socket after replying, so a client that
     waits for EOF can hang until its own timeout. A reply that declares no
     length is bounded by the serving layer closing the socket — for HEAD one
-    brief read proves whether a body followed. ``host`` is the address dialled:
-    the loopback unless a test needs to prove the bind covers every interface.
+    brief read must come back empty, so a reply that stays open past
+    ``HEAD_BODY_GRACE``, or a body arriving after it, fails here instead of
+    scoring as a body-less reply. ``host`` is the address dialled: the loopback
+    unless a test needs to prove the bind covers every interface.
     """
     method = raw_request.split(b" ", 1)[0]
     with socket.create_connection(
@@ -487,10 +490,20 @@ def _request(raw_request, host=HOST):
         if method == b"HEAD":
             sock.settimeout(HEAD_BODY_GRACE)
             try:
-                body += sock.recv(4096)
-            except OSError:
-                # The serving layer ended the reply without sending a body.
-                pass
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                pytest.fail(
+                    "HEAD reply was neither closed nor ended within "
+                    f"HEAD_BODY_GRACE ({HEAD_BODY_GRACE}s): a body-less "
+                    "reply cannot be told from a stalled connection"
+                )
+            if chunk:
+                pytest.fail(
+                    f"HEAD reply carried {len(chunk)} body bytes: {chunk!r}"
+                )
+            # The empty chunk is itself the observation: the serving layer
+            # closed the reply, which is what ends a reply that declares no
+            # body on a connection it will not reuse.
         elif lengths:
             outstanding = int(lengths[0]) - len(body)
             if outstanding > 0:
@@ -539,6 +552,7 @@ def test_get_response_headers_on_the_wire():
     # application therefore emits no keep-alive header, so a single truthful
     # value reaches the client instead of a contradictory pair.
     assert _header(headers, b"connection") == [b"close"]
+    assert _header(headers, b"keep-alive") == []
     assert body == EXPECTED_BODY
     assert len(body) == 14
 
@@ -601,6 +615,9 @@ def test_head_has_no_content_length_and_no_body():
         status_line, headers, body = _split_response(reply)
 
     assert status_line.startswith(b"HTTP/1.1 200")
+    # Every reply carries exactly one date, so the absences below are asserted
+    # against a header block this test actually parsed, not an empty one.
+    assert len(_header(headers, b"date")) == 1
     assert _header(headers, b"content-length") == []
     assert _header(headers, b"transfer-encoding") == []
     assert _header(headers, b"content-type") == []
@@ -736,6 +753,31 @@ def test_bind_conflict_exits_1_with_no_stdout():
     assert result.returncode == 1
     assert result.stdout == b""
     assert result.stderr != b""
+
+
+def test_sigint_exits_zero_with_no_output():
+    """SIGINT ends the run with status 0 and nothing on either stream.
+
+    The original died by the signal itself, so the port's clean exit is an
+    accepted difference; this pins it. The signal is sent only after the
+    startup line has been consumed, because one that arrives earlier can land
+    before the entrypoint has installed its handler and then produce the
+    traceback and signal death the contract rules out.
+    """
+    if sys.platform == "win32":
+        # Popen.send_signal supports only SIGTERM, CTRL_C_EVENT and
+        # CTRL_BREAK_EVENT there, and raises ValueError for SIGINT.
+        pytest.skip("send_signal cannot deliver SIGINT on Windows")
+    with running_server() as (proc, _startup):
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=10)
+        remaining_stdout, stderr = _stop(proc)
+
+    # Exit code 0 rather than death by the signal, and no shutdown line: the
+    # entrypoint answers an interrupt by ending silently.
+    assert proc.returncode == 0
+    assert remaining_stdout == b""
+    assert stderr == b""
 
 
 def test_sigterm_ends_the_process_and_releases_the_port():

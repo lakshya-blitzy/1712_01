@@ -220,7 +220,7 @@ python -m pytest
 Three modules, each stating a different part of the contract:
 
 - `tests/test_parity.py` — in-process assertions through Flask's test client, opening no socket: `200` for every method and path in the matrix, the exact body bytes, `Content-Length: 14`, the absence of `Content-Type`, and the same single answer for the whole matrix. It also sends a 1 MB declared body and a chunked body and asserts 14 bytes come back, because the listener never reads one.
-- `tests/test_process.py` — a real child process running `app.py`: the single startup line and no further output across many requests, the headers that reach the socket, HEAD framing, an HTTP/1.0 request, 200 requests at 50-way concurrency all answered identically, a second instance exiting `1` with nothing on stdout, and `SIGTERM` ending the process and releasing the port.
+- `tests/test_process.py` — a real child process running `app.py`: the single startup line and no further output across many requests, the headers that reach the socket, HEAD framing, an HTTP/1.0 request, 200 requests at 50-way concurrency all answered identically, a second instance exiting `1` with nothing on stdout, `SIGTERM` ending the process and releasing the port, and `SIGINT` exiting `0` with nothing printed.
 - `tests/test_db_integration.py` — datastore connectivity through SQLAlchemy: it composes its URL at run time from `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_NAME` and `B_DB_PASSWORD`, opens one connection, asserts a `SELECT 1` round trip and disposes the engine. When any of the five is unset it **skips**, naming the variables it needs.
 
 The datastore test on its own:
