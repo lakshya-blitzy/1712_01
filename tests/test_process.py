@@ -18,7 +18,7 @@ receives one interim frame rather than two.
 risk binding the port in-process.
 
 This module serialises on the port instead of assuming it is alone. The port is
-the literal ``3000`` from ``server (1).js:5``, so only one server can bind it
+the literal ``3000`` the source binds, so only one server can bind it
 host-wide: a session-scoped fixture takes this module's own claim on the port,
 then waits, bounded, for the port itself to be free, and skips with a reason
 naming the port and nothing else when something else keeps it. Two runs of this
@@ -35,9 +35,11 @@ its children, so the service is observed exactly as an operator starts it.
 """
 
 import contextlib
+import os
 import queue
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -52,7 +54,7 @@ APP_PATH = REPO_ROOT / "app.py"
 HOST = "127.0.0.1"
 PORT = 3000
 
-# The readiness line of server (1).js:5, including its newline and its trailing
+# The readiness line the source logs, including its newline and its trailing
 # slash; the text is the contract, not a prefix of it.
 STARTUP_LINE = b"Server running at http://127.0.0.1:3000/\n"
 EXPECTED_BODY = b"Hello, World!\n"
@@ -84,13 +86,17 @@ EXPECT_CONTINUE_FRAME = b"HTTP/1.1 100 Continue\r\n\r\n"
 STARTUP_TIMEOUT = 15.0
 SOCKET_TIMEOUT = 10.0
 
-# Only one process host-wide can bind the literal port, so a run claims the
-# port for the whole session and waits this long for the port itself to be
-# free before it skips. The claim file is this module's own: the host lock the
-# documented command wraps the suite in belongs to that command.
+# Only one process host-wide can bind the literal port, so a run claims
+# the port for the whole session and waits this long for the port itself
+# to be free before it skips. The claim is an advisory lock on a file
+# inside a directory this user created for itself: a name in a directory
+# other users can write to belongs to whoever creates it first, and a
+# process there could hold the claim and skip every assertion below, or
+# hand this module a FIFO instead of a file and fail the whole module.
 PORT_FREE_TIMEOUT = 60.0
 PORT_FREE_POLL = 0.25
-PORT_LOCK_PATH = Path("/tmp/parity-port3000.module.lock")
+CLAIM_DIRECTORY_NAME = "parity-port3000-claim"
+CLAIM_FILE_NAME = "port.lock"
 
 # HEAD declares no length, so its reply is bounded by the serving layer closing
 # the socket: one brief read is enough to show whether a body followed.
@@ -228,16 +234,76 @@ def _await_free_port(deadline):
         time.sleep(PORT_FREE_POLL)
 
 
+def _user_id():
+    """Return this process's numeric user id, or ``0`` where it has none."""
+    getter = getattr(os, "getuid", None)
+    return 0 if getter is None else getter()
+
+
+def _claim_path():
+    """Return the claim file's path, creating this user's directory for it.
+
+    The directory is created with no permission for anybody else, so a
+    file inside it cannot be put there by another user, and both the
+    directory and the file stay in place between runs: unlinking a file a
+    waiting run holds would hand the next run a different file at the same
+    path. ``None`` means this run has no claim, and the port probe alone
+    then decides whether the suite may run.
+    """
+    directory = Path("/tmp") / f"{CLAIM_DIRECTORY_NAME}-{_user_id()}"
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != _user_id() or info.st_mode & 0o077:
+        return None
+    return directory / CLAIM_FILE_NAME
+
+
+def _open_claim(path):
+    """Open the claim as one plain file of this user's, or return ``None``.
+
+    ``O_NOFOLLOW`` refuses a symlink and ``O_NONBLOCK`` keeps the open from
+    waiting on a FIFO; the descriptor is kept only when it is a regular
+    file this user owns. Anything else is closed and treated as no claim,
+    so a surprising object at that path costs this run its exclusion rather
+    than hanging the suite or skipping its assertions.
+    """
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError:
+        return None
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _user_id():
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
 @contextlib.contextmanager
 def _port_claim(deadline):
-    """Hold this module's claim on the port, or skip past ``deadline``.
+    """Hold this run's advisory claim on the port, or go on without one.
 
-    A probe cannot be atomic with a child's bind, so two runs would still race
-    between the probe and the bind; the claim is what makes the port exclusive.
-    It is taken on this module's own file rather than on the host lock the
-    documented command wraps the suite in, because a lock on that one blocks on
-    the lock the run's own parent holds. A platform with no advisory file locks
-    gets no claim, and the probe above is then the only serialisation there is.
+    A probe cannot be atomic with a child's bind, so two runs would still
+    race between the probe and the bind: the claim is what makes the port
+    exclusive, and what lets two runs of this module take turns instead of
+    colliding. A claim this run cannot take costs only that exclusion — the
+    platform has no advisory file locks, the claim file cannot be opened as
+    one plain file of this user's, or another process keeps holding it past
+    ``deadline``. The port probe that follows then answers for the port
+    itself and skips naming the port alone, so nothing at the claim's path
+    can turn the assertions below into a skip.
     """
     try:
         import fcntl
@@ -245,20 +311,26 @@ def _port_claim(deadline):
         # Windows has no advisory file locks; the probe still applies there.
         yield
         return
-    with open(PORT_LOCK_PATH, "a+") as claim:
+    path = _claim_path()
+    descriptor = None if path is None else _open_claim(path)
+    if descriptor is None:
+        yield
+        return
+    try:
         while True:
             try:
-                fcntl.flock(claim.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    pytest.skip(
-                        f"another run of this module holds port {PORT} on "
-                        "this host, so this run cannot spawn its server"
-                    )
+                    # The claim is not this run's to take: the port probe
+                    # is the remaining arbitration, so go on to it.
+                    break
                 time.sleep(PORT_FREE_POLL)
                 continue
             break
         yield
+    finally:
+        os.close(descriptor)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -431,7 +503,7 @@ def test_startup_line_is_exact_and_the_only_output():
     """The startup line is the readiness contract, and nothing follows it."""
     with running_server() as (proc, startup):
         assert startup == STARTUP_LINE, (
-            "startup line differs from server (1).js:5: "
+            "startup line differs from the readiness line the source logs: "
             f"expected {STARTUP_LINE!r}, got {startup!r}"
         )
         for _ in range(5):
@@ -644,9 +716,9 @@ def test_sigterm_ends_the_process_and_releases_the_port():
     with running_server() as (proc, _startup):
         proc.terminate()
         proc.wait(timeout=10)
-        # No pipe is polled for readiness in this module any more, so a Windows
-        # child gets this far and reaches this branch, where terminate()
-        # reports an exit status instead of a signal number.
+        # terminate() reports an exit status rather than a signal number on
+        # Windows, so the signal number is asserted only where the platform
+        # reports one.
         if sys.platform != "win32":
             assert proc.returncode == -signal.SIGTERM
         else:
