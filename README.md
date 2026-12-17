@@ -1,6 +1,6 @@
 # Hello, World! responder — a Python 3 / Flask port of `server (1).js`
 
-This service is one HTTP listener on TCP port 3000. It answers every request — every method, every path, every query, with or without headers or a body — with status `200` and exactly 14 bytes, `Hello, World!\n`. It declares no route, reads nothing from the request, authenticates nobody, persists nothing and reads no configuration, because the five-line Node source it ports does none of those things and the port preserves that contract instead of widening it. The implementation is `app.py`; `server (1).js` is retained byte-identical as the behavioural reference the port is measured against, and no delivered command and no test executes it.
+This service is one HTTP listener on TCP port 3000. It answers every request — every method, every path, every query, with or without headers or a body — with status `200`, and for every method except `HEAD` with exactly 14 bytes, `Hello, World!\n`; `HEAD` receives the same status and headers with no body and no `Content-Length`, as the contract table's HEAD row states. It declares no route, reads nothing from the request, authenticates nobody, persists nothing and reads no configuration, because the five-line Node source it ports does none of those things and the port preserves that contract instead of widening it. The implementation is `app.py`; `server (1).js` is retained byte-identical as the behavioural reference the port is measured against, and no delivered command and no test executes it.
 
 ## Requirements
 
@@ -32,6 +32,8 @@ On Windows PowerShell the third line is:
 .venv\Scripts\Activate.ps1
 ```
 
+On Windows the other lines keep their meaning but change spelling: use `py -3 --version` and `py -3 -m venv .venv` (or `python` instead of `py -3` where it is on `PATH`), because `python3` is not normally a command there; once the environment is active, `pip` is that environment's own `.venv\Scripts\pip.exe`, and `python app.py` is unchanged.
+
 The prompt shows `(.venv)` once the environment is active, and every later command in this document assumes it still is. `deactivate` leaves it. The virtual environment is not ceremony: the response framing, the header set and the HEAD behaviour this port must preserve are Werkzeug's behaviour at the pinned version, so the pins are installed as written and not upgraded.
 
 A successful bind prints exactly one line, and nothing else for the lifetime of the process:
@@ -52,7 +54,7 @@ npm install lodash
 node "server (1).js"
 ```
 
-The quotes around the file name are mandatory: it contains a space and parentheses. The file is retained purely as the behavioural reference for the port — no delivered command and no test runs it — and installing `lodash` is a decision about your own working tree, not a prerequisite of this repository.
+The quotes around the file name are mandatory: it contains a space and parentheses. The file is retained purely as the behavioural reference for the port — no delivered command and no test runs it — and installing `lodash` is a decision about your own working tree, not a prerequisite of this repository. Run in the repository root, `npm install lodash` writes `node_modules/` into the checkout and, because this repository has no manifest, also creates a `package.json` and a `package-lock.json` there; run it in a scratch directory if the tree should stay clean.
 
 ## Verification with curl
 
@@ -115,7 +117,7 @@ It runs without editing because the **shell** expands `$A_API_TOKEN` from the re
 | Body | Exactly 14 bytes, `Hello, World!\n`. |
 | Normal response headers | `Date` present, `Content-Length: 14`; **no `Content-Type`**, **no `Server`**. |
 | HEAD | `Date` and connection headers only; **no `Content-Length`**; zero body bytes. |
-| Methods and paths | GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS and TRACE on any path or query return `200` with the same 14 bytes: no 404, no 405, no automatic `OPTIONS` handling. |
+| Methods and paths | GET, POST, PUT, DELETE, PATCH, OPTIONS and TRACE on any path or query return `200` with the same 14 bytes; HEAD returns `200` with headers only and zero body bytes, as the HEAD row above states: no 404, no 405, no automatic `OPTIONS` handling. |
 | Request body | Never read; a 1 MB declared body and a chunked body each still return `200` and 14 bytes. |
 | Startup output | Exactly one stdout line, `Server running at http://127.0.0.1:3000/`, written after the bind; nothing per request. |
 | Bind conflict | No stdout line, a diagnostic on stderr, exit code `1`, no retry. |
@@ -125,9 +127,9 @@ It runs without editing because the **shell** expands `$A_API_TOKEN` from the re
 
 Four, each with the reason it is accepted. None of them is a defect to repair.
 
-1. **Connection handling.** The Python serving layer appends its own `Connection: close` after the application's headers and disables HTTP/1.1 keep-alive. The application could emit `Connection: keep-alive` and `Keep-Alive: timeout=5`, but the client would then receive a contradictory pair and could not tell whether the socket would be reused. The port therefore emits neither and lets the single truthful `Connection: close` stand, so a client reconnects instead of waiting on a socket the server will not reuse. Status, body and the remaining headers are unchanged. Changing server does not close the gap: the alternatives measured either refuse a hop-by-hop header from a WSGI application outright or add their own `Server` header and an HTTP/1.0 status line.
-2. **Parser-level rejections.** Which requests are *accepted at all* is decided by the runtime's HTTP parser in both stacks, and neither the original nor the port expresses that decision. Node answers `400` to a non-standard method token or a missing `Host` and `431` to an oversized header block; the Python serving layer accepts those, and the application answers them `200` like everything else. Reproducing the rejections would mean coding a rejection set the original never contained. No request the original served successfully receives a different answer.
-3. **HTTP/1.0 framing.** The original delimited an HTTP/1.0 response body by closing the connection, with no length. The port sends `Content-Length: 14` and closes. Declining to set a length would make the serving layer fall back to chunked transfer encoding, which is invalid in an HTTP/1.0 response and would corrupt the body for such a client.
+1. **Connection handling.** The Python serving layer appends its own `Connection: close` after the application's headers and disables HTTP/1.1 keep-alive. The application could emit `Connection: keep-alive` and `Keep-Alive: timeout=5`, but the client would then receive a contradictory pair and could not tell whether the socket would be reused. The Python port therefore emits neither and lets the single truthful `Connection: close` stand, so a client reconnects instead of waiting on a socket the server will not reuse. Status, body and the remaining headers are unchanged. Changing server does not close the gap: the alternatives measured either refuse a hop-by-hop header from a WSGI application outright or add their own `Server` header and an HTTP/1.0 status line.
+2. **Parser-level rejections.** Which requests are *accepted at all* is decided by the runtime's HTTP parser in both stacks, and neither the original nor the Python port expresses that decision. Node answers `400` to a non-standard method token or a missing `Host` and `431` to an oversized header block; the Python serving layer accepts those, and the application answers them `200` like everything else. Reproducing the rejections would mean coding a rejection set the original never contained. No request the original served successfully receives a different answer.
+3. **HTTP/1.0 framing.** The original delimited an HTTP/1.0 response body by closing the connection, with no length. The Python port sends `Content-Length: 14` and closes. Declining to set a length would make the serving layer fall back to chunked transfer encoding, which is invalid in an HTTP/1.0 response and would corrupt the body for such a client.
 4. **Failure and exit details.** The bind-conflict diagnostic is the serving layer's text rather than Node's uncaught-exception stack, and an interrupt (`Ctrl+C`) exits `0` rather than dying by a signal. Exit code `1` on a busy port, silence on stdout and immediacy are all preserved.
 
 ## Configuration Reference — Part A (application and API access)
@@ -147,7 +149,7 @@ Four, each with the reason it is accepted. None of them is a defect to repair.
 | `DB_HOST` | Hostname of the PostgreSQL server the datastore test connects to. | `hostname` — a non-empty string containing no whitespace and no `://` | The reader's shell environment only. |
 | `DB_PORT` | TCP port of that server. | `port` — ASCII digits only, forming an integer from 1 to 65535 | The reader's shell environment only. |
 | `DB_USER` | PostgreSQL role the datastore test authenticates as; that role's password is `B_DB_PASSWORD`. | `non_empty` | The reader's shell environment only. |
-| `DB_NAME` | Database the datastore test connects to and the seed script targets. | `non_empty` | The reader's shell environment only. |
+| `DB_NAME` | Database the datastore test connects to. `seed.sql` reads no database name — it lets `psql` choose the database from its own connection defaults — so point `psql` at this database yourself when you run the seed. | `non_empty` | The reader's shell environment only. |
 
 `app.py` has no data path — it imports no driver, opens no connection and issues no query — so Part B is inert for the running service and matters only to the datastore test and the seed script.
 
@@ -179,7 +181,7 @@ NAME: malformed
 | --- | --- |
 | `0` | Every non-optional entry is `present`; the check passed. |
 | `1` | Drift: at least one non-optional entry is `absent` or `malformed`. |
-| `2` | The check could not run: an argument it does not recognise was supplied, or the manifest is missing, unreadable, not valid JSON or does not match its schema. |
+| `2` | The check could not run: an argument it does not recognise was supplied, or the manifest is missing, unreadable, not valid JSON, or not shaped as its schema requires — the document is not a JSON object, `schema_version` is not the integer `1`, `formats` is not an object, `variables` is not an array, an entry is not an object, an entry carries a key the manifest does not define, an entry lacks a valid `name` or repeats one, an entry lacks a valid `purpose` or `format`, `secret` or `optional` is not boolean, or an entry names a format the manifest does not declare or the script does not support. |
 
 `Z_UNUSED_KEY` is the only optional entry, so its absence never fails the run. On a host where the datastore is not configured, the four datastore names report `absent` and the script exits `1`; that is the expected outcome, not a defect. The check reports presence and coarse format only: it prints **no value, no length, no character window and no digest**, so its output can be shared as it stands. A length and a first-four/last-four window are partial disclosures that survive masking, and value-level drift — "has this secret changed since the last run?" — cannot be evidenced without persisting a value-derived form of the secret, so it is not attempted here. The durable substitute for that question is the secrets manager's own version or rotation metadata for each name, which lives outside this repository.
 
@@ -188,13 +190,18 @@ NAME: malformed
 `seed.sql` is a bootstrap script that only an operator runs:
 
 ```bash
-export B_DB_PASSWORD   # already set in your shell; never write its value into a file
+export B_DB_PASSWORD="<B_DB_PASSWORD>"
+export PGHOST="<DB_HOST>"
+export PGPORT="<DB_PORT>"
+export PGUSER="<DB_USER>"
+export PGDATABASE="<DB_NAME>"
+export PGPASSWORD="<B_DB_PASSWORD>"
 psql -f seed.sql
 ```
 
 It creates `app_user (username text primary key, password text not null)` if it is absent, reads the password with `\getenv admin_password B_DB_PASSWORD`, interpolates it into the statement as `:'admin_password'`, and upserts the `admin` row. It is idempotent: running it again leaves one `admin` row and rotates its password.
 
-`export B_DB_PASSWORD` re-exports the variable your shell already holds; if it is not set there, put it in your environment from your secrets manager first — never in a file in this repository. The value is taken from the environment **at run time**, so the file contains the variable's name and the psql variable, never the value — and the value never reaches the command line or the process table either. `psql` connects using its own standard connection defaults, so point it at the target database the way you normally do. The script needs a `psql` client that supports `\getenv` (PostgreSQL 15 or newer) with `B_DB_PASSWORD` exported. Neither the application nor the test suite invokes, imports or depends on it.
+The block gives `psql` its connection settings and its password while keeping the credential out of every file here. `B_DB_PASSWORD` is the variable the script's `\getenv` reads; the four `PG*` settings map onto the same four datastore names `tests/test_db_integration.py` reads — `PGHOST` for `DB_HOST`, `PGPORT` for `DB_PORT`, `PGUSER` for `DB_USER` and `PGDATABASE` for `DB_NAME` — and `PGPASSWORD` carries the password. Each `<...>` is a placeholder for the value your environment holds, taken from your secrets manager and never written into a file in this repository. `psql` does **not** read the four `DB_*` names — they are this repository's tooling vocabulary, not libpq's — so with nothing supplied it falls back to its own defaults (local socket, OS user, a database of that name), which is not the target; the same four settings can instead be given as flags: `psql -h <DB_HOST> -p <DB_PORT> -U <DB_USER> -d <DB_NAME> -f seed.sql`. Run the command from the repository root, because `seed.sql` is a relative path. The password reaches `psql` through the environment and never as an argument, so it never reaches the command line or the process table — and `psql` prompts for it or reads `~/.pgpass` if you would rather not export `PGPASSWORD`. `\getenv` reads the value **at run time**, so `seed.sql` itself contains the variable's name and the psql variable, never the value. The script exits non-zero without creating anything when `B_DB_PASSWORD` is unset or empty. It needs a `psql` client that supports `\getenv` (PostgreSQL 15 or newer). Neither the application nor the test suite invokes, imports or depends on it.
 
 ## Tests
 
@@ -217,7 +224,7 @@ python -m pytest tests/test_db_integration.py
 
 A skip is the expected result on a host where those five names are not set; providing the settings is the way to make it run, and changing the test is not. Its connection URL exists only in the documented shape `postgresql+psycopg://<DB_USER>:<B_DB_PASSWORD>@<DB_HOST>:<DB_PORT>/<DB_NAME>`, assembled at run time with `sqlalchemy.engine.URL.create` so the password renders as `***` in any error message or log.
 
-The suite is **serial by construction**: port 3000 is a literal, so `tests/test_parity.py` and `tests/test_process.py` must not run in parallel, and no parallel runner such as `pytest-xdist` should be used. Stop any `app.py` you started yourself before running it. The parity assertions carry their own literal expected values instead of importing the application's constants, so a change in `app.py` cannot silently rewrite what is asserted.
+The suite is **serial by construction**: port 3000 is a literal, so `tests/test_process.py` — the only module that binds it — takes its own claim on the port for its whole session and waits up to a minute for the port to be free. A second run of the suite therefore takes its turn behind the first instead of failing on the port, and if the port is not its to bind after that minute — another run holding the claim, or another process holding the port — the module skips its cases with a reason naming the port and nothing else. Run the suite once at a time anyway, and use no parallel runner such as `pytest-xdist`: the module keeps the literal port to itself for the session, so worker parallelism buys nothing here. `tests/test_parity.py` binds nothing: it drives Flask's test client in process, so it passes even while another process holds the port. Stop any `app.py` you started yourself before running the suite. The parity assertions carry their own literal expected values instead of importing the application's constants, so a change in `app.py` cannot silently rewrite what is asserted.
 
 ## Layout
 
@@ -231,7 +238,7 @@ The suite is **serial by construction**: port 3000 is a literal, so `tests/test_
 ├── config/
 │   └── required_env.json        # manifest of variable names, purposes, formats and optionality — no values
 ├── docs/
-│   └── environment-setup.md     # the same setup and verification guide, in Hindi
+│   └── environment-setup.md     # the setup and basic-verification guide, in Hindi
 ├── scripts/
 │   └── check_config.py          # presence-and-format check over the manifest
 ├── tests/

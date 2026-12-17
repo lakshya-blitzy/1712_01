@@ -4,17 +4,29 @@ Every test here spawns the real entrypoint — ``sys.executable app.py`` from th
 repository root, the command the README documents — and asserts the behaviour
 that exists only outside the WSGI seam: the single startup line, silence per
 request, the headers that reach the socket, HEAD framing, the reply to an
-HTTP/1.0 request, correctness at 50-way concurrency, exit code 1 with nothing on
-stdout when the port is taken, and prompt death on ``SIGTERM`` with the port
-released.
+HTTP/1.0 request, an answer on the host's non-loopback address (the only way
+to tell a bind on every interface from a loopback-only bind), correctness at
+50-way concurrency, exit code 1 with nothing on stdout when the port is taken,
+and prompt death on ``SIGTERM`` with the port released.
+
+Two serving-layer answers a client can see are covered as well: a request line
+that names no version is refused with the serving layer's error page instead of
+being answered with a bare body, and an ``Expect: 100-continue`` request
+receives one interim frame rather than two.
 
 ``app.py`` is never imported: importing is a different seam, and it would also
 risk binding the port in-process.
 
-This module is serial by construction. The port is the literal ``3000`` from
-``server (1).js:5``, so only one server can run at a time and the module must not
-be run under ``pytest -n``/xdist: parallel workers would each try to bind that
-same literal port.
+This module serialises on the port instead of assuming it is alone. The port is
+the literal ``3000`` from ``server (1).js:5``, so only one server can bind it
+host-wide: a session-scoped fixture takes this module's own claim on the port,
+then waits, bounded, for the port itself to be free, and skips with a reason
+naming the port and nothing else when something else keeps it. Two runs of this
+module on one host therefore take turns instead of colliding. It must still
+not be run under ``pytest -n``/xdist: worker parallelism would put every worker
+behind this same claim in turn, so the module's cases still run one at a time,
+and the workers that do not get the claim wait for it or skip it rather than
+testing anything.
 
 Every expectation is a hand-written literal rather than an import of the
 application's constants, so a change to ``app.py`` cannot silently rewrite what
@@ -23,7 +35,7 @@ its children, so the service is observed exactly as an operator starts it.
 """
 
 import contextlib
-import select
+import queue
 import signal
 import socket
 import subprocess
@@ -46,8 +58,39 @@ STARTUP_LINE = b"Server running at http://127.0.0.1:3000/\n"
 EXPECTED_BODY = b"Hello, World!\n"
 EXPECTED_LENGTH = b"14"
 
+# Request lines the serving layer's parser reads as HTTP/0.9: a version that
+# suppresses the status line and every header. Node answered each of them with
+# a 400, and none may reach a client as a bare body.
+UNPARSED_REQUEST_LINES = (
+    b"GET  HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n\r\n",
+    b"GET /\r\n\r\n",
+    b"GET  HTTP/1.0\r\n\r\n",
+    b"GET / HTTP/0.9\r\n\r\n",
+)
+
+# A body-carrying request that asks to be told when to send it. Node wrote one
+# interim frame; the serving layer writes its own, so the stdlib handler's
+# second one must not reach the wire.
+EXPECT_CONTINUE_REQUEST = (
+    b"POST / HTTP/1.1\r\n"
+    b"Host: 127.0.0.1:3000\r\n"
+    b"Content-Length: 5\r\n"
+    b"Expect: 100-continue\r\n"
+    b"\r\n"
+    b"hello"
+)
+EXPECT_CONTINUE_FRAME = b"HTTP/1.1 100 Continue\r\n\r\n"
+
 STARTUP_TIMEOUT = 15.0
 SOCKET_TIMEOUT = 10.0
+
+# Only one process host-wide can bind the literal port, so a run claims the
+# port for the whole session and waits this long for the port itself to be
+# free before it skips. The claim file is this module's own: the host lock the
+# documented command wraps the suite in belongs to that command.
+PORT_FREE_TIMEOUT = 60.0
+PORT_FREE_POLL = 0.25
+PORT_LOCK_PATH = Path("/tmp/parity-port3000.module.lock")
 
 # HEAD declares no length, so its reply is bounded by the serving layer closing
 # the socket: one brief read is enough to show whether a body followed.
@@ -81,25 +124,127 @@ def _read_startup(proc):
     """Return the child's first stdout line, bounded by ``STARTUP_TIMEOUT``.
 
     A hung child fails the test instead of hanging the suite, and a child that
-    died first is reported with the serving layer's own diagnostic.
+    died first is reported with the serving layer's own diagnostic. The line is
+    collected on its own thread because pipe readiness cannot be polled on all
+    platforms and a bare ``readline`` would block past the deadline on a
+    partial line; the deadline therefore bounds the wait, never the read. That
+    thread takes exactly one line and exits, so everything written after it
+    stays in the child's buffered stdout for ``_stop`` to observe.
     """
+    lines = queue.Queue(maxsize=1)
+
+    def read_one_line():
+        try:
+            lines.put(proc.stdout.readline())
+        except (OSError, ValueError):
+            # The pipe went away under the read: report it as a closed stdout.
+            lines.put(b"")
+
+    threading.Thread(target=read_one_line, daemon=True).start()
     deadline = time.monotonic() + STARTUP_TIMEOUT
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _fail_startup(proc, f"no startup line within {STARTUP_TIMEOUT}s")
-        ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
-        if not ready:
+        try:
+            line = lines.get(timeout=min(remaining, 0.5))
+        except queue.Empty:
             if proc.poll() is not None:
                 _fail_startup(
                     proc,
                     f"exited with status {proc.returncode} before printing a line",
                 )
             continue
-        line = proc.stdout.readline()
         if not line:
-            _fail_startup(proc, "closed stdout before printing a line")
+            reason = "closed stdout before printing a line"
+            status = proc.poll()
+            if status is not None:
+                reason = f"exited with status {status} before printing a line"
+            _fail_startup(proc, reason)
         return line
+
+
+def _port_is_free():
+    """Report whether nothing on this host holds the literal port.
+
+    ``SO_REUSEADDR`` lets the probe bind past a ``TIME_WAIT`` socket an earlier
+    server left behind while still failing against a live listener, and a bind
+    on the wildcard address also collides with a listener bound to one address
+    only. The socket is closed on every path, so the probe holds nothing.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is None:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        else:
+            # Windows sees a live listener only through an exclusive bind.
+            probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        probe.bind(("0.0.0.0", PORT))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
+def _await_free_port(deadline):
+    """Wait until the port is free, skipping once ``deadline`` has passed.
+
+    The claim below excludes another run of this module; the probe answers for
+    a server started some other way, whose owner takes no lock. It holds no
+    socket, so the bind-conflict test's deliberate second instance still
+    collides with the application's own listener: this wait can neither fake
+    nor mask that conflict.
+    """
+    while not _port_is_free():
+        if time.monotonic() >= deadline:
+            pytest.skip(
+                f"port {PORT} is held by another process on this host; this "
+                "module cannot spawn its server"
+            )
+        time.sleep(PORT_FREE_POLL)
+
+
+@contextlib.contextmanager
+def _port_claim(deadline):
+    """Hold this module's claim on the port, or skip past ``deadline``.
+
+    A probe cannot be atomic with a child's bind, so two runs would still race
+    between the probe and the bind; the claim is what makes the port exclusive.
+    It is taken on this module's own file rather than on the host lock the
+    documented command wraps the suite in, because a lock on that one blocks on
+    the lock the run's own parent holds. A platform with no advisory file locks
+    gets no claim, and the probe above is then the only serialisation there is.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        # Windows has no advisory file locks; the probe still applies there.
+        yield
+        return
+    with open(PORT_LOCK_PATH, "a+") as claim:
+        while True:
+            try:
+                fcntl.flock(claim.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.skip(
+                        f"another run of this module holds port {PORT} on "
+                        "this host, so this run cannot spawn its server"
+                    )
+                time.sleep(PORT_FREE_POLL)
+                continue
+            break
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def exclusive_port():
+    """Hold the port for this session, once it is this run's to bind."""
+    with _port_claim(time.monotonic() + PORT_FREE_TIMEOUT):
+        _await_free_port(time.monotonic() + PORT_FREE_TIMEOUT)
+        yield
 
 
 @contextlib.contextmanager
@@ -131,8 +276,8 @@ def _stop(proc):
     """End a child and return ``(remaining_stdout, remaining_stderr)``.
 
     What comes back is everything written after the startup line already
-    consumed, which is how "nothing per request" is asserted without racing a
-    ``select`` against a live pipe.
+    consumed, which is how "nothing per request" is asserted once the child has
+    exited rather than by polling a live pipe.
     """
     _terminate(proc)
     return proc.stdout.read(), proc.stderr.read()
@@ -192,17 +337,48 @@ def _read_header_block(sock):
     return buffer
 
 
-def _request(raw_request):
+def _non_loopback_ipv4():
+    """Return this host's non-loopback IPv4 address, or ``None``.
+
+    The UDP connect sends no packet: it only asks the routing table which local
+    address would carry one, and that is the address another host reaches this
+    service on. The hostname lookup is the fallback for a host with no default
+    route, and an address counts only when it is neither loopback nor the
+    wildcard.
+    """
+    addresses = []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        addresses.append(probe.getsockname()[0])
+    except OSError:
+        # No route out: the hostname lookup below is the remaining source.
+        pass
+    finally:
+        probe.close()
+    try:
+        addresses.extend(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        # An unresolvable hostname leaves whatever the route table reported.
+        pass
+    for address in addresses:
+        if address and not address.startswith("127.") and address != "0.0.0.0":
+            return address
+    return None
+
+
+def _request(raw_request, host=HOST):
     """Send raw request bytes and return the reply framed by its own headers.
 
     Framing comes from ``Content-Length`` and never from reading to EOF: this
     serving layer drains the request socket after replying, so a client that
     waits for EOF can hang until its own timeout. A reply that declares no
     length is bounded by the serving layer closing the socket — for HEAD one
-    brief read proves whether a body followed.
+    brief read proves whether a body followed. ``host`` is the address dialled:
+    the loopback unless a test needs to prove the bind covers every interface.
     """
     method = raw_request.split(b" ", 1)[0]
-    with socket.create_connection((HOST, PORT), timeout=SOCKET_TIMEOUT) as sock:
+    with socket.create_connection((host, PORT), timeout=SOCKET_TIMEOUT) as sock:
         sock.sendall(raw_request)
         received = _read_header_block(sock)
         head, _, body = received.partition(b"\r\n\r\n")
@@ -268,6 +444,30 @@ def test_get_response_headers_on_the_wire():
     assert len(body) == 14
 
 
+def test_non_loopback_address_gets_the_same_reply():
+    """The bind covers every interface, so another host can reach it.
+
+    Every other request here dials the loopback address, which a server bound
+    to ``127.0.0.1`` answers just as well. Dialling the address this host
+    itself is reached on is the only way to tell a bind on every interface from
+    a loopback-only bind, so this one request proves it and the rest stay on
+    the loopback the startup line names.
+    """
+    address = _non_loopback_ipv4()
+    if address is None:
+        pytest.skip("this host has no non-loopback IPv4 address to dial")
+    request = b"GET / HTTP/1.1\r\nHost: " + address.encode("ascii")
+    request += b":3000\r\n\r\n"
+    with running_server():
+        reply = _request(request, host=address)
+        status_line, headers, body = _split_response(reply)
+
+    assert status_line == b"HTTP/1.1 200 OK"
+    assert _header(headers, b"content-length") == [EXPECTED_LENGTH]
+    assert body == EXPECTED_BODY
+    assert len(body) == 14
+
+
 def test_head_has_no_content_length_and_no_body():
     """HEAD returns the headers only: no length, no body, no media type."""
     with running_server():
@@ -288,13 +488,63 @@ def test_http_1_0_request_is_length_delimited_and_closes():
         reply = _request(b"GET / HTTP/1.0\r\n\r\n")
         status_line, headers, body = _split_response(reply)
 
-    # The serving layer answers with its own protocol version, so only the code
-    # is asserted here, never the request's token echoed back.
-    assert status_line.split(b" ", 2)[1] == b"200"
+    # The serving layer answers with its own protocol version: a request sent
+    # as HTTP/1.0 receives a full HTTP/1.1 status line, never its own token
+    # echoed back, so the whole line is asserted, not the numeric code alone.
+    assert status_line == b"HTTP/1.1 200 OK"
     assert _header(headers, b"content-length") == [EXPECTED_LENGTH]
     assert _header(headers, b"connection") == [b"close"]
     assert _header(headers, b"transfer-encoding") == []
     assert body == EXPECTED_BODY
+
+
+@pytest.mark.parametrize("raw_request", UNPARSED_REQUEST_LINES)
+def test_a_request_without_a_version_gets_an_error_page(raw_request):
+    """A request read as HTTP/0.9 gets a 400 page, never a bare body."""
+    with running_server() as (proc, _startup):
+        reply = _request(raw_request)
+        remaining_stdout, stderr = _stop(proc)
+
+    status_line, headers, body = _split_response(reply)
+    # A bare body carries no status line at all, which is what "HTTP/0.9" does
+    # to every header for that version: the page is the only parseable answer.
+    assert status_line.startswith(b"HTTP/1.1 400"), (
+        f"{raw_request!r} was answered with {reply!r}"
+    )
+    assert _header(headers, b"content-length") != [], reply
+    assert body != EXPECTED_BODY
+    assert remaining_stdout == b""
+    assert stderr == b""
+
+
+def test_expect_100_continue_gets_one_interim_frame():
+    """One 100 Continue frame precedes the 200, the way Node wrote it."""
+    with running_server() as (proc, _startup):
+        with socket.create_connection(
+            (HOST, PORT), timeout=SOCKET_TIMEOUT
+        ) as sock:
+            sock.sendall(EXPECT_CONTINUE_REQUEST)
+            buffer = b""
+            deadline = time.monotonic() + SOCKET_TIMEOUT
+            # Bounded by the socket timeout and this deadline, never by EOF:
+            # the serving layer drains the request socket after replying.
+            while not buffer.endswith(EXPECTED_BODY):
+                if time.monotonic() > deadline:
+                    pytest.fail(f"reply never completed: {buffer!r}")
+                try:
+                    chunk = sock.recv(4096)
+                except OSError as exc:
+                    pytest.fail(f"no reply within {SOCKET_TIMEOUT}s: {exc!r}")
+                if not chunk:
+                    pytest.fail(f"connection closed early: {buffer!r}")
+                buffer += chunk
+        remaining_stdout, stderr = _stop(proc)
+
+    assert buffer.count(EXPECT_CONTINUE_FRAME) == 1, buffer
+    assert buffer.count(b"HTTP/1.1 200 OK") == 1, buffer
+    assert buffer.endswith(EXPECTED_BODY)
+    assert remaining_stdout == b""
+    assert stderr == b""
 
 
 def test_200_requests_at_50_way_concurrency_are_all_identical():
@@ -367,6 +617,9 @@ def test_sigterm_ends_the_process_and_releases_the_port():
     with running_server() as (proc, _startup):
         proc.terminate()
         proc.wait(timeout=10)
+        # No pipe is polled for readiness in this module any more, so a Windows
+        # child gets this far and reaches this branch, where terminate()
+        # reports an exit status instead of a signal number.
         if sys.platform != "win32":
             assert proc.returncode == -signal.SIGTERM
         else:
@@ -382,4 +635,3 @@ def test_sigterm_ends_the_process_and_releases_the_port():
         status_line, _, body = _split_response(reply)
         assert status_line.startswith(b"HTTP/1.1 200")
         assert body == EXPECTED_BODY
-

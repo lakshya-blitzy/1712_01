@@ -73,21 +73,71 @@ def shape_headers(resp):
 
 
 class ParityRequestHandler(WSGIRequestHandler):
-    """Strip the two pieces of output the original never produced.
+    """Trim the serving layer to the output the original produced.
 
-    Both belong to the serving layer instead of the application: ``Server`` is
-    written by ``send_response`` alongside ``Date``, and the per-request access
-    log comes from the same method. The overrides are kept this narrow so error
-    diagnostics still reach stderr.
+    Every override here belongs to the serving layer, never to the
+    application. ``send_header`` drops the single ``Server`` keyword that
+    ``send_response`` would otherwise write alongside ``Date``. The access log
+    and the error log are both silenced: the original printed nothing per
+    request, and the inherited error path would echo a malformed request line,
+    caller-supplied text with its query string, to stderr. ``timeout``
+    restores the bound Node's 60-second ``headersTimeout`` put on a connection
+    that never finishes its headers, so a silent socket cannot hold a worker
+    thread for ever; an expiry reaches the silenced error path, not stderr. A
+    request the parser read as HTTP/0.9 is refused with the serving layer's
+    own error page, because that version suppresses the status line and every
+    header and would otherwise answer with a bare body. ``handle_expect_100``
+    writes nothing, leaving the one ``100 Continue`` frame ``run_wsgi`` sends
+    ahead of the reply.
 
     No connection header is emitted from the application: this serving layer
     appends its own ``Connection: close`` after the application's headers, so
-    adding ``Connection: keep-alive`` and ``Keep-Alive: timeout=5`` would send a
-    duplicate, contradictory pair and leave a client unable to tell whether the
-    socket will be reused.
+    adding ``Connection: keep-alive`` and ``Keep-Alive: timeout=5`` would send
+    a duplicate, contradictory pair and leave a client unable to tell whether
+    the socket will be reused.
     """
 
+    # Node's headersTimeout (60 seconds) destroyed a connection that had not
+    # finished sending its headers. Nothing bounded one here, so a client that
+    # opened a socket and stayed silent held a worker thread for the process's
+    # whole life. socketserver applies this to the request socket.
+    timeout = 60
+
+    def parse_request(self):
+        # A request line without a version is read as HTTP/0.9, which
+        # suppresses the status line and every header: answering one would put
+        # a bare body on the wire. The parser's own answer stands for anything
+        # it already refused, and a real HTTP/1.0 or 1.1 request is untouched.
+        if not super().parse_request():
+            return False
+        if self.request_version < "HTTP/1.0":
+            self.send_error(400, "Bad request syntax (%r)" % self.requestline)
+            return False
+        return True
+
+    def send_error(self, code, message=None, explain=None):
+        # The error page is framed by the version the request carried, so a
+        # request refused before it named one would be sent with no status line
+        # and no headers at all. The serving layer's own version makes the page
+        # a parseable response, which is what the original's 400 was.
+        if getattr(self, "request_version", "") < "HTTP/1.0":
+            self.request_version = self.protocol_version
+        super().send_error(code, message, explain)
+
+    def handle_expect_100(self):
+        # run_wsgi writes one "100 Continue" frame itself, ahead of the reply,
+        # so the inherited handler must not write a second one.
+        return True
+
     def log_request(self, code="-", size="-"):
+        pass
+
+    def log_error(self, format, *args):
+        # The inherited error path puts the rejected request line here.
+        pass
+
+    def log_message(self, format, *args):
+        # log_error forwards here, so both entries are closed.
         pass
 
     def send_header(self, keyword, value):
@@ -98,8 +148,8 @@ class ParityRequestHandler(WSGIRequestHandler):
 
 def main():
     """Bind the literal socket, announce it once, and serve until signalled."""
-    # Silences the development-server banner; nothing else may be logged either,
-    # because the process prints exactly one line for its whole lifetime.
+    # Silences the development-server banner; nothing else may be logged
+    # either, because the process prints exactly one line in its lifetime.
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
     # make_server binds during construction, so a busy port raises here and the

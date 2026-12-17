@@ -51,7 +51,7 @@
     },
     {
       "name": "DB_NAME",
-      "purpose": "Database name the integration test connects to and the seed script targets.",
+      "purpose": "Database name the datastore integration test connects to. seed.sql reads no database name: it leaves the choice to psql's own connection defaults, so point psql at this database yourself when running the seed.",
       "format": "non_empty",
       "secret": false,
       "optional": false

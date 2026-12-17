@@ -127,6 +127,11 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         raise ManifestError(f"cannot read manifest: {reason}") from None
+    except UnicodeDecodeError:
+        # Undecodable bytes make the manifest as unreadable as a missing file,
+        # and the exception's own text names the offending byte and its offset,
+        # so this message stays fixed rather than quoting it.
+        raise ManifestError("cannot read manifest: not valid UTF-8") from None
     try:
         document = json.loads(raw)
     except json.JSONDecodeError as exc:
