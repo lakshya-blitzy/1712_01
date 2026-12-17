@@ -120,6 +120,7 @@ It runs without editing because the **shell** expands `$A_API_TOKEN` from the re
 | Startup output | Exactly one stdout line, `Server running at http://127.0.0.1:3000/`, written after the bind; nothing per request. |
 | Bind conflict | No stdout line, a diagnostic on stderr, exit code `1`, no retry. |
 | `SIGTERM` | Immediate process death, no shutdown line. |
+| `SIGINT` (`Ctrl+C`) | Exit code `0` with nothing printed on stdout or stderr, and no shutdown line. |
 
 ## Accepted differences from the Node original
 
