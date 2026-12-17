@@ -18,11 +18,17 @@ secret changed since its last run?") is deliberately not answered, because
 evidencing it would require persisting a value-derived form of the secret; its
 durable substitute is the secrets manager's own rotation metadata.
 
+The script takes no arguments and no options: run it bare. Any argument,
+``--help`` included, is unrecognised, so it prints the usage line and the
+exit-code legend to standard error and exits 2 without checking anything;
+nothing is written to standard output on that path.
+
 Exit codes:
     0  every non-optional entry is ``present``
     1  drift: at least one non-optional entry is ``absent`` or ``malformed``
-    2  the check could not run: the manifest is missing, unreadable, not valid
-       JSON, or does not match its schema
+    2  the check could not run: an argument it does not recognise was supplied,
+       or the manifest is missing, unreadable, not valid JSON, or does not
+       match its schema
 """
 
 import json
@@ -35,9 +41,23 @@ MANIFEST_PATH = (
     Path(__file__).resolve().parent.parent / "config" / "required_env.json"
 )
 
+# The manifest schema version this code understands. A manifest that declares
+# any other version is rejected rather than parsed under these assumptions,
+# because a reshaped manifest can carry keys whose meaning has changed.
+SCHEMA_VERSION = 1
+ENTRY_KEYS = frozenset({"name", "purpose", "format", "secret", "optional"})
+
 PRESENT = "present"
 ABSENT = "absent"
 MALFORMED = "malformed"
+
+USAGE = "usage: check_config.py"
+EXIT_CODES = (
+    "  0  every non-optional entry is present\n"
+    "  1  drift: at least one non-optional entry is absent or malformed\n"
+    "  2  the check could not run: unrecognised argument, or the manifest is\n"
+    "     missing, unreadable, not valid JSON, or does not match its schema"
+)
 
 _ABSENT = object()
 
@@ -65,11 +85,24 @@ def _is_port(value: str) -> bool:
 
     Digits are restricted to ASCII, because Unicode digits such as ``\u00b2``
     and ``\u0661`` satisfy ``str.isdigit`` while ``int`` rejects some of
-    them.
+    them. The magnitude is decided on the digit string instead of through
+    ``int``: converting an arbitrarily long run of digits raises
+    ``ValueError`` once it passes the interpreter's integer-string conversion
+    limit, and that would end the report part-way rather than report this
+    entry as ``malformed``. Leading zeros are dropped, so a zero-padded port
+    still reads as its numeric value, and the remaining ASCII digits are
+    compared with ``65535`` by length and then as strings, which is numeric
+    order for ASCII digits. No digit of the value is counted or returned.
     """
     if not (value.isascii() and value.isdigit()):
         return False
-    return 1 <= int(value) <= 65535
+    digits = value.lstrip("0")
+    if digits == "":
+        return False
+    limit = "65535"
+    if len(digits) != len(limit):
+        return len(digits) < len(limit)
+    return digits <= limit
 
 
 PREDICATES: dict[str, Callable[[str], bool]] = {
@@ -104,6 +137,14 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
 
     if not isinstance(document, dict):
         raise ManifestError("manifest must be a JSON object")
+    # Compared by type as well as by value: JSON ``true`` equals 1 in Python,
+    # and the string "1" or the float 1.0 would pass a bare equality test.
+    declared_version = document.get("schema_version")
+    if type(declared_version) is not int or declared_version != SCHEMA_VERSION:
+        reason = (
+            f"manifest 'schema_version' must be the integer {SCHEMA_VERSION}"
+        )
+        raise ManifestError(reason)
     declared_formats = document.get("formats")
     if not isinstance(declared_formats, dict):
         raise ManifestError("manifest key 'formats' must be an object")
@@ -122,6 +163,12 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
         if name in seen:
             raise ManifestError(f"{location} repeats the name {name}")
         seen.add(name)
+        # Keys are named, never their values: an unrecognised key is reported
+        # by name only, so a value smuggled into the manifest stays unread.
+        unknown = sorted(set(entry) - ENTRY_KEYS)
+        if unknown:
+            reason = f"has unknown key(s): {', '.join(unknown)}"
+            raise ManifestError(f"{location} ({name}) {reason}")
         for key in ("purpose", "format"):
             if not isinstance(entry.get(key), str) or entry[key] == "":
                 raise ManifestError(
@@ -155,6 +202,10 @@ def verdict(entry: dict[str, Any]) -> str:
 
 def main() -> int:
     """Print one verdict line per manifest entry and return the exit code."""
+    if sys.argv[1:]:
+        print(USAGE, file=sys.stderr)
+        print(EXIT_CODES, file=sys.stderr)
+        return 2
     try:
         entries = load_manifest(MANIFEST_PATH)
     except ManifestError as exc:

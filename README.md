@@ -161,7 +161,7 @@ The check reports whether the configuration names are present and shaped as expe
 python scripts/check_config.py
 ```
 
-It reads `config/required_env.json`, resolved from the script's own location so the current directory does not matter, and prints one line per manifest entry in manifest order:
+The script takes no arguments and no options, so run it bare as shown: any argument, `--help` included, is unrecognised and exits `2`. It reads `config/required_env.json`, resolved from the script's own location so the current directory does not matter, and prints one line per manifest entry in manifest order:
 
 ```text
 NAME: present
@@ -179,7 +179,7 @@ NAME: malformed
 | --- | --- |
 | `0` | Every non-optional entry is `present`; the check passed. |
 | `1` | Drift: at least one non-optional entry is `absent` or `malformed`. |
-| `2` | The check could not run: the manifest is missing, unreadable or not valid JSON. |
+| `2` | The check could not run: an argument it does not recognise was supplied, or the manifest is missing, unreadable, not valid JSON or does not match its schema. |
 
 `Z_UNUSED_KEY` is the only optional entry, so its absence never fails the run. On a host where the datastore is not configured, the four datastore names report `absent` and the script exits `1`; that is the expected outcome, not a defect. The check reports presence and coarse format only: it prints **no value, no length, no character window and no digest**, so its output can be shared as it stands. A length and a first-four/last-four window are partial disclosures that survive masking, and value-level drift — "has this secret changed since the last run?" — cannot be evidenced without persisting a value-derived form of the secret, so it is not attempted here. The durable substitute for that question is the secrets manager's own version or rotation metadata for each name, which lives outside this repository.
 
