@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "description": "Inventory of the configuration variable names that the tooling around this service references, with each entry's purpose, expected format and secrecy; it holds names, purposes and formats only, and no value and no value-derived form of one (encoded, hashed, reversed or partial) is recorded anywhere in it. app.py reads no environment variable, so these names document the tooling and never the service, and because the datastore entries are required, a presence-and-format check legitimately exits non-zero on a host where the datastore is not configured, which is intended behaviour rather than a defect to repair by marking them optional.",
+  "formats": {
+    "non_empty": "A non-empty string whose first and last characters are not whitespace.",
+    "hostname": "A non-empty string containing no whitespace and no :// substring.",
+    "port": "Digits only, forming an integer from 1 to 65535."
+  },
+  "variables": [
+    {
+      "name": "A_API_TOKEN",
+      "purpose": "Bearer token shown in the README's ready-to-run curl example, passed by name as $A_API_TOKEN so the reader's shell expands it locally. The service never reads it: the Flask application inspects no request header, so a 200 response does not validate the token.",
+      "format": "non_empty",
+      "secret": true,
+      "optional": false
+    },
+    {
+      "name": "B_DB_PASSWORD",
+      "purpose": "Password for the PostgreSQL role named by DB_USER, read at run time by tests/test_db_integration.py when it composes its connection URL and carried into seed.sql through psql's \\getenv admin_password B_DB_PASSWORD, so neither file stores a value. The request called this variable DB_PASSWORD, while the environment supplies it as B_DB_PASSWORD, and every artefact binds to the name that actually exists.",
+      "format": "non_empty",
+      "secret": true,
+      "optional": false
+    },
+    {
+      "name": "Z_UNUSED_KEY",
+      "purpose": "A key present in the executing environment that no application code and no test reads and that no artefact depends on, recorded so the drift check reports it like every other entry. It is the only optional entry here, so its absence cannot fail that check.",
+      "format": "non_empty",
+      "secret": true,
+      "optional": true
+    },
+    {
+      "name": "DB_HOST",
+      "purpose": "Hostname of the PostgreSQL server the datastore integration test connects to.",
+      "format": "hostname",
+      "secret": false,
+      "optional": false
+    },
+    {
+      "name": "DB_PORT",
+      "purpose": "TCP port of that PostgreSQL server, an integer from 1 to 65535.",
+      "format": "port",
+      "secret": false,
+      "optional": false
+    },
+    {
+      "name": "DB_USER",
+      "purpose": "PostgreSQL role name used to authenticate; the role's password is B_DB_PASSWORD.",
+      "format": "non_empty",
+      "secret": false,
+      "optional": false
+    },
+    {
+      "name": "DB_NAME",
+      "purpose": "Database name the datastore integration test connects to. seed.sql reads no database name: it leaves the choice to psql's own connection defaults, so point psql at this database yourself when running the seed.",
+      "format": "non_empty",
+      "secret": false,
+      "optional": false
+    }
+  ]
+}
